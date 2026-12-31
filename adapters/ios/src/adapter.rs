@@ -47,7 +47,7 @@ use crate::{
         ActionHandlerNoMut, ActionHandlerWrapper, ActiveTextInput, ActiveTextInputCell, Context,
     },
     event::{EventGenerator, QueuedEvents, layout_event, screen_changed_event},
-    filters::{element_at_point, filter},
+    filters::{element_at_point, exposed_children, filter},
     node::PlatformNode,
     text::TextTokenizer,
     util::from_view_point,
@@ -602,7 +602,8 @@ impl Adapter {
                 .into_iter()
                 .collect::<Vec<Retained<NSObject>>>()
         } else {
-            node.filtered_children(filter)
+            exposed_children(&node)
+                .into_iter()
                 .filter_map(|node| context.get_or_create_platform_node(node.id()))
                 .map(PlatformNode::into_ns_object)
                 .collect::<Vec<Retained<NSObject>>>()

@@ -33,7 +33,7 @@ use std::{
 use crate::{
     attributed_text::attributed_value,
     context::Context,
-    filters::{filter, filter_for_is_accessibility_element},
+    filters::{container_parent, exposed_children, filter, filter_for_is_accessibility_element},
     util::{UIAccessibilityExpandedStatus, to_cg_rect, to_screen_rect, toggle_button_trait},
 };
 
@@ -444,8 +444,8 @@ declare_class!(
                 if filter_for_is_accessibility_element(node) == FilterResult::Include {
                     return NSArray::new();
                 }
-                let children: Vec<Retained<NSObject>> = node
-                    .filtered_children(&filter)
+                let children: Vec<Retained<NSObject>> = exposed_children(node)
+                    .into_iter()
                     .filter_map(|child| context.get_or_create_platform_node(child.id()))
                     .map(PlatformNode::into_ns_object)
                     .collect();
@@ -560,7 +560,7 @@ impl PlatformNode {
         let parent_id = {
             let tree = context.tree.borrow();
             let node = tree.state().node_by_id(self.ivars().node_id)?;
-            node.parent().map(|p| p.id())
+            container_parent(&node).map(|p| p.id())
         };
         match parent_id {
             Some(parent_id) => context

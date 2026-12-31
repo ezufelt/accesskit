@@ -3,7 +3,7 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-use accesskit::{Action, Point};
+use accesskit::{Action, Point, Role};
 use accesskit_consumer::{FilterResult, NodeRef};
 use std::iter::successors;
 
@@ -46,6 +46,41 @@ pub(crate) fn filter_for_is_accessibility_element(node: &NodeRef) -> FilterResul
     FilterResult::Include
 }
 
+fn is_popup(node: &NodeRef) -> bool {
+    matches!(
+        node.role(),
+        Role::Menu | Role::ListBox | Role::MenuListPopup
+    )
+}
+
+/// The children to list in a container. Some toolkits put a control's pop-up
+/// inside the control. VoiceOver ignores an element's children, so such a
+/// pop-up is listed right after its control instead.
+pub(crate) fn exposed_children<'a>(node: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
+    fn push<'a>(node: NodeRef<'a>, result: &mut Vec<NodeRef<'a>>) {
+        result.push(node);
+        if filter_for_is_accessibility_element(&node) == FilterResult::Include {
+            for popup in node.filtered_children(filter).filter(is_popup) {
+                push(popup, result);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for child in node.filtered_children(filter) {
+        push(child, &mut result);
+    }
+    result
+}
+
+/// The node whose container lists this one: the nearest filtered ancestor
+/// that isn't itself an element.
+pub(crate) fn container_parent<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    successors(node.filtered_parent(&filter), |node| {
+        node.filtered_parent(&filter)
+    })
+    .find(|node| filter_for_is_accessibility_element(node) != FilterResult::Include)
+}
+
 fn has_actionable_or_container_child(node: &NodeRef) -> bool {
     node.filtered_children(&filter).any(|child| {
         NodeWrapper(&child).has_non_scroll_action()
@@ -64,9 +99,13 @@ fn has_focusable_child_or_any_grandchild(node: &NodeRef) -> bool {
 /// moves its cursor back to a real element.
 pub(crate) fn element_at_point<'a>(root: NodeRef<'a>, point: Point) -> Option<NodeRef<'a>> {
     let hit = root.node_at_point(point, &filter).unwrap_or(root);
-    successors(Some(hit), |node| node.filtered_parent(&filter))
-        .filter(|node| filter_for_is_accessibility_element(node) == FilterResult::Include)
-        .last()
+    successors(Some(hit), |node| {
+        (!is_popup(node))
+            .then(|| node.filtered_parent(&filter))
+            .flatten()
+    })
+    .filter(|node| filter_for_is_accessibility_element(node) == FilterResult::Include)
+    .last()
 }
 
 #[cfg(test)]
@@ -293,5 +332,66 @@ mod tests {
     #[test]
     fn hit_test_skips_focusable_container() {
         assert_eq!(hit_test_focusable_list_box(Point::new(150.0, 50.0)), None);
+    }
+    /// A clickable button with a menu inside it, as Godot's OptionButton is.
+    fn button_with_popup() -> accesskit_consumer::Tree {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![CHILD_1_ID]);
+        let mut button = Node::new(Role::Button);
+        button.add_action(Action::Click);
+        button.set_bounds(accesskit::Rect::new(0.0, 0.0, 100.0, 20.0));
+        button.set_children(vec![NodeId(2)]);
+        let mut menu = Node::new(Role::Menu);
+        menu.set_bounds(accesskit::Rect::new(0.0, 20.0, 100.0, 40.0));
+        menu.set_children(vec![NodeId(3)]);
+        let mut item = Node::new(Role::MenuItem);
+        item.add_action(Action::Click);
+        item.set_bounds(accesskit::Rect::new(0.0, 20.0, 100.0, 40.0));
+        build_tree(vec![
+            (ROOT_ID, root),
+            (CHILD_1_ID, button),
+            (NodeId(2), menu),
+            (NodeId(3), item),
+        ])
+    }
+
+    fn id_of(tree: &accesskit_consumer::Tree, id: u64) -> NodeRef<'_> {
+        tree.state()
+            .root()
+            .filtered_children(filter)
+            .flat_map(|button| {
+                let menus: Vec<_> = button.filtered_children(filter).collect();
+                let items: Vec<_> = menus
+                    .iter()
+                    .flat_map(|menu| menu.filtered_children(filter))
+                    .collect();
+                std::iter::once(button).chain(menus).chain(items)
+            })
+            .nth(id as usize)
+            .unwrap()
+    }
+
+    #[test]
+    fn popup_is_listed_after_its_control() {
+        let tree = button_with_popup();
+        let ids: Vec<_> = super::exposed_children(&tree.state().root())
+            .iter()
+            .map(|node| node.id())
+            .collect();
+        assert_eq!(ids, vec![id_of(&tree, 0).id(), id_of(&tree, 1).id()]);
+    }
+
+    #[test]
+    fn popup_shares_its_controls_container() {
+        let tree = button_with_popup();
+        let container = super::container_parent(&id_of(&tree, 1)).unwrap();
+        assert_eq!(container.id(), tree.state().root().id());
+    }
+
+    #[test]
+    fn point_in_popup_does_not_hit_its_control() {
+        let tree = button_with_popup();
+        let hit = super::element_at_point(tree.state().root(), accesskit::Point::new(50.0, 30.0));
+        assert_eq!(hit.map(|node| node.id()), Some(id_of(&tree, 2).id()));
     }
 }
